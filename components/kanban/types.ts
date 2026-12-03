@@ -58,6 +58,9 @@ export interface KanbanTask {
   status: TaskStatus;
   priority: TaskPriority;
   progress: number;
+  estimatedHours: number | null;
+  workStartedAt: string | null;
+  workedSeconds: number;
   startDate: string; // YYYY-MM-DD or ""
   dueDate: string; // YYYY-MM-DD or ""
   assigneeId: string | null;

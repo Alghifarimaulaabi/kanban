@@ -7,7 +7,14 @@ import {
   canAccessProject,
   formatDateInput,
   parseOptionalDate,
+  serializeKanbanTask,
 } from "@/lib/project-access";
+import {
+  buildWipLimitAlert,
+  formatEstimatedHours,
+  parseEstimatedHoursInput,
+  WIP_LIMITED_STATUSES,
+} from "@/lib/task-time";
 
 const VALID_STATUSES = new Set<TaskStatus>([
   "BACKLOG",
@@ -60,16 +67,6 @@ export async function PATCH(
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
   }
 
-  const existing = await prisma.task.findFirst({
-    where: { id: taskId, projectId },
-    include: {
-      assignee: { select: { id: true, name: true } },
-    },
-  });
-  if (!existing) {
-    return NextResponse.json({ error: "Task not found" }, { status: 404 });
-  }
-
   const body = (await request.json().catch(() => null)) as {
     title?: string;
     description?: string;
@@ -79,6 +76,7 @@ export async function PATCH(
     startDate?: string | null;
     dueDate?: string | null;
     progress?: number;
+    estimatedHours?: number | string | null;
   } | null;
 
   const data: {
@@ -90,6 +88,9 @@ export async function PATCH(
     startDate?: Date | null;
     dueDate?: Date | null;
     progress?: number;
+    estimatedHours?: number | null;
+    workStartedAt?: Date | null;
+    workedSeconds?: number;
   } = {};
 
   if (typeof body?.title === "string") {
@@ -134,143 +135,222 @@ export async function PATCH(
     data.progress = Math.max(0, Math.min(100, Math.round(body.progress)));
   }
 
-  const activityEntries: { action: string; summary: string; actorId: string }[] =
-    [];
-
-  if (data.status && data.status !== existing.status) {
-    activityEntries.push({
-      action: "STATUS_CHANGED",
-      summary: `Memindahkan status dari ${STATUS_LABELS[existing.status]} → ${STATUS_LABELS[data.status]}`,
-      actorId: session.user.id,
-    });
-  }
-
-  if (data.priority && data.priority !== existing.priority) {
-    activityEntries.push({
-      action: "PRIORITY_CHANGED",
-      summary: `Mengubah prioritas dari ${PRIORITY_LABELS[existing.priority]} → ${PRIORITY_LABELS[data.priority]}`,
-      actorId: session.user.id,
-    });
-  }
-
-  if ("assigneeId" in data && data.assigneeId !== existing.assigneeId) {
-    const nextAssignee = data.assigneeId
-      ? await prisma.user.findUnique({
-          where: { id: data.assigneeId },
-          select: { name: true },
-        })
-      : null;
-    const fromName = existing.assignee?.name ?? "Unassigned";
-    const toName = nextAssignee?.name ?? "Unassigned";
-    activityEntries.push({
-      action: "ASSIGNEE_CHANGED",
-      summary: `Mengubah assignee dari ${fromName} → ${toName}`,
-      actorId: session.user.id,
-    });
-  }
-
-  if (typeof data.progress === "number" && data.progress !== existing.progress) {
-    activityEntries.push({
-      action: "PROGRESS_UPDATED",
-      summary: `Memperbarui progress dari ${existing.progress}% → ${data.progress}%`,
-      actorId: session.user.id,
-    });
-  }
-
-  const prevStart = formatDateInput(existing.startDate);
-  const prevDue = formatDateInput(existing.dueDate);
-  const nextStart = "startDate" in data ? formatDateInput(data.startDate ?? null) : prevStart;
-  const nextDue = "dueDate" in data ? formatDateInput(data.dueDate ?? null) : prevDue;
-
-  if (nextStart !== prevStart || nextDue !== prevDue) {
-    const parts: string[] = [];
-    if (nextStart !== prevStart) {
-      parts.push(`Start: ${prevStart || "-"} → ${nextStart || "-"}`);
+  if (body && "estimatedHours" in body) {
+    const parsedEstimate = parseEstimatedHoursInput(body.estimatedHours);
+    if (!parsedEstimate.valid) {
+      return NextResponse.json(
+        { error: "Estimasi waktu pengerjaan harus berupa angka lebih dari 0 jam." },
+        { status: 400 },
+      );
     }
-    if (nextDue !== prevDue) {
-      parts.push(`Due: ${prevDue || "-"} → ${nextDue || "-"}`);
+    data.estimatedHours = parsedEstimate.value;
+  }
+
+  const result = await prisma.$transaction(async (tx) => {
+    const existing = await tx.task.findFirst({
+      where: { id: taskId, projectId },
+      include: {
+        assignee: { select: { id: true, name: true } },
+      },
+    });
+    if (!existing) {
+      return { kind: "notFound" as const };
     }
-    activityEntries.push({
-      action: "SCHEDULE_UPDATED",
-      summary: `Memperbarui jadwal (${parts.join(", ")})`,
-      actorId: session.user.id,
-    });
-  }
 
-  const titleChanged =
-    typeof data.title === "string" && data.title !== existing.title;
-  const descChanged =
-    "description" in data && (data.description ?? null) !== (existing.description ?? null);
+    if (
+      data.status &&
+      WIP_LIMITED_STATUSES.has(data.status) &&
+      data.status !== existing.status
+    ) {
+      const existingWip = await tx.task.findFirst({
+        where: {
+          projectId,
+          status: data.status,
+          id: { not: taskId },
+        },
+        select: { id: true, title: true },
+      });
+      if (existingWip) {
+        return {
+          kind: "conflict" as const,
+          conflict: { status: data.status, title: existingWip.title },
+        };
+      }
+    }
 
-  if (titleChanged || descChanged) {
-    activityEntries.push({
-      action: "DETAILS_UPDATED",
-      summary: titleChanged && descChanged
-        ? "Memperbarui judul & deskripsi task"
-        : titleChanged
-          ? `Mengubah judul task menjadi "${data.title}"`
-          : "Memperbarui deskripsi task",
-      actorId: session.user.id,
-    });
-  }
+    const nextStatus = data.status ?? existing.status;
+    const now = new Date();
+    if (existing.status !== "IN_PROGRESS" && nextStatus === "IN_PROGRESS") {
+      data.workStartedAt = now;
+    } else if (existing.status === "IN_PROGRESS" && nextStatus !== "IN_PROGRESS") {
+      const extraSeconds = existing.workStartedAt
+        ? Math.max(
+            0,
+            Math.floor((now.getTime() - existing.workStartedAt.getTime()) / 1000),
+          )
+        : 0;
+      data.workedSeconds = existing.workedSeconds + extraSeconds;
+      data.workStartedAt = null;
+    }
 
-  const task = await prisma.task.update({
-    where: { id: taskId },
-    data: {
-      ...data,
-      activities:
-        activityEntries.length > 0
-          ? {
-              create: activityEntries,
-            }
-          : undefined,
-    },
-    include: {
-      assignee: { select: { id: true, name: true, email: true } },
-      comments: {
-        orderBy: { createdAt: "asc" },
-        include: {
-          author: { select: { id: true, name: true, email: true } },
+    const activityEntries: {
+      action: string;
+      summary: string;
+      actorId: string;
+    }[] = [];
+
+    if (data.status && data.status !== existing.status) {
+      activityEntries.push({
+        action: "STATUS_CHANGED",
+        summary: `Memindahkan status dari ${STATUS_LABELS[existing.status]} → ${STATUS_LABELS[data.status]}`,
+        actorId: session.user.id,
+      });
+    }
+
+    if (data.priority && data.priority !== existing.priority) {
+      activityEntries.push({
+        action: "PRIORITY_CHANGED",
+        summary: `Mengubah prioritas dari ${PRIORITY_LABELS[existing.priority]} → ${PRIORITY_LABELS[data.priority]}`,
+        actorId: session.user.id,
+      });
+    }
+
+    if ("assigneeId" in data && data.assigneeId !== existing.assigneeId) {
+      const nextAssignee = data.assigneeId
+        ? await tx.user.findUnique({
+            where: { id: data.assigneeId },
+            select: { name: true },
+          })
+        : null;
+      const fromName = existing.assignee?.name ?? "Unassigned";
+      const toName = nextAssignee?.name ?? "Unassigned";
+      activityEntries.push({
+        action: "ASSIGNEE_CHANGED",
+        summary: `Mengubah assignee dari ${fromName} → ${toName}`,
+        actorId: session.user.id,
+      });
+    }
+
+    if (
+      typeof data.progress === "number" &&
+      data.progress !== existing.progress
+    ) {
+      activityEntries.push({
+        action: "PROGRESS_UPDATED",
+        summary: `Memperbarui progress dari ${existing.progress}% → ${data.progress}%`,
+        actorId: session.user.id,
+      });
+    }
+
+    const prevStart = formatDateInput(existing.startDate);
+    const prevDue = formatDateInput(existing.dueDate);
+    const nextStart =
+      "startDate" in data ? formatDateInput(data.startDate ?? null) : prevStart;
+    const nextDue =
+      "dueDate" in data ? formatDateInput(data.dueDate ?? null) : prevDue;
+
+    if (nextStart !== prevStart || nextDue !== prevDue) {
+      const parts: string[] = [];
+      if (nextStart !== prevStart) {
+        parts.push(`Start: ${prevStart || "-"} → ${nextStart || "-"}`);
+      }
+      if (nextDue !== prevDue) {
+        parts.push(`Due: ${prevDue || "-"} → ${nextDue || "-"}`);
+      }
+      activityEntries.push({
+        action: "SCHEDULE_UPDATED",
+        summary: `Memperbarui jadwal (${parts.join(", ")})`,
+        actorId: session.user.id,
+      });
+    }
+
+    if (
+      "estimatedHours" in data &&
+      (data.estimatedHours ?? null) !== (existing.estimatedHours ?? null)
+    ) {
+      const prevEst = existing.estimatedHours
+        ? formatEstimatedHours(existing.estimatedHours)
+        : "-";
+      const nextEst = data.estimatedHours
+        ? formatEstimatedHours(data.estimatedHours)
+        : "-";
+      activityEntries.push({
+        action: "SCHEDULE_UPDATED",
+        summary: `Mengubah estimasi waktu (${prevEst} → ${nextEst})`,
+        actorId: session.user.id,
+      });
+    }
+
+    const titleChanged =
+      typeof data.title === "string" && data.title !== existing.title;
+    const descChanged =
+      "description" in data &&
+      (data.description ?? null) !== (existing.description ?? null);
+
+    if (titleChanged || descChanged) {
+      activityEntries.push({
+        action: "DETAILS_UPDATED",
+        summary:
+          titleChanged && descChanged
+            ? "Memperbarui judul & deskripsi task"
+            : titleChanged
+              ? `Mengubah judul task menjadi "${data.title}"`
+              : "Memperbarui deskripsi task",
+        actorId: session.user.id,
+      });
+    }
+
+    const task = await tx.task.update({
+      where: { id: taskId },
+      data: {
+        ...data,
+        activities:
+          activityEntries.length > 0
+            ? {
+                create: activityEntries,
+              }
+            : undefined,
+      },
+      include: {
+        assignee: { select: { id: true, name: true, email: true } },
+        comments: {
+          orderBy: { createdAt: "asc" },
+          include: {
+            author: { select: { id: true, name: true, email: true } },
+          },
+        },
+        activities: {
+          orderBy: { createdAt: "desc" },
+          include: {
+            actor: { select: { id: true, name: true, email: true } },
+          },
         },
       },
-      activities: {
-        orderBy: { createdAt: "desc" },
-        include: {
-          actor: { select: { id: true, name: true, email: true } },
-        },
-      },
-    },
+    });
+
+    return { kind: "ok" as const, task };
   });
+
+  if (result.kind === "notFound") {
+    return NextResponse.json({ error: "Task not found" }, { status: 404 });
+  }
+
+  if (result.kind === "conflict") {
+    return NextResponse.json(
+      {
+        error: buildWipLimitAlert(
+          result.conflict.status,
+          result.conflict.title,
+        ),
+      },
+      { status: 409 },
+    );
+  }
 
   revalidateTaskViews(projectId);
 
   return NextResponse.json({
-    task: {
-      id: task.id,
-      title: task.title,
-      description: task.description ?? "",
-      status: task.status,
-      priority: task.priority,
-      progress: task.progress,
-      startDate: formatDateInput(task.startDate),
-      dueDate: formatDateInput(task.dueDate),
-      assigneeId: task.assigneeId,
-      assignee: task.assignee,
-      comments: task.comments.map((c) => ({
-        id: c.id,
-        content: c.content,
-        roleTag: c.roleTag === "PIC" ? "PIC" : "QC",
-        createdAt: c.createdAt.toISOString(),
-        author: c.author,
-      })),
-      activities: task.activities.map((a) => ({
-        id: a.id,
-        action: a.action,
-        summary: a.summary,
-        createdAt: a.createdAt.toISOString(),
-        actor: a.actor,
-      })),
-    },
+    task: serializeKanbanTask(result.task),
   });
 }
 

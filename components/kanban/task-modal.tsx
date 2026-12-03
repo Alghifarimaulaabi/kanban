@@ -5,6 +5,16 @@ import { CloseIcon, TrashIcon } from "@/components/admin/admin-icons";
 import { getInitials } from "@/components/admin/types";
 import { BrutalButton } from "@/components/login/brutal-button";
 import { BrutalInput } from "@/components/login/brutal-input";
+import { AlertIcon } from "@/components/login/icons";
+import {
+  buildWipLimitAlert,
+  formatEstimatedHours,
+  formatWorkedDuration,
+  getTaskWorkedSeconds,
+  isTaskDurationOverdue,
+  parseEstimatedHoursInput,
+  WIP_LIMITED_STATUSES,
+} from "@/lib/task-time";
 import {
   KANBAN_COLUMNS,
   TASK_PRIORITY_LABELS,
@@ -65,6 +75,7 @@ interface TaskModalProps {
   onClose: () => void;
   projectId: string;
   members: KanbanMember[];
+  tasks: KanbanTask[];
   currentUserName: string;
   defaultStatus?: TaskStatus;
   defaultDueDate?: string;
@@ -94,6 +105,7 @@ export function TaskModal({
   onClose,
   projectId,
   members,
+  tasks,
   currentUserName,
   defaultStatus = "BACKLOG",
   defaultDueDate = "",
@@ -119,11 +131,15 @@ export function TaskModal({
   const [assigneeId, setAssigneeId] = useState(
     editingTask?.assigneeId ?? defaultAssigneeId,
   );
+  const [estimatedHoursInput, setEstimatedHoursInput] = useState(
+    editingTask?.estimatedHours != null ? String(editingTask.estimatedHours) : "",
+  );
   const [startDate, setStartDate] = useState(editingTask?.startDate ?? "");
   const [dueDate, setDueDate] = useState(
     editingTask?.dueDate ?? defaultDueDate,
   );
   const [progress, setProgress] = useState<number>(editingTask?.progress ?? 0);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [formError, setFormError] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
@@ -144,6 +160,14 @@ export function TaskModal({
   const [noteError, setNoteError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (!isOpen || !editingTask?.workStartedAt) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, editingTask?.workStartedAt]);
+
+  useEffect(() => {
     if (!isOpen) return;
 
     function handleKeyDown(event: KeyboardEvent) {
@@ -162,6 +186,30 @@ export function TaskModal({
 
   if (!isOpen) return null;
 
+  const wipConflictTask =
+    WIP_LIMITED_STATUSES.has(status) && status !== editingTask?.status
+      ? (tasks.find((t) => t.status === status && t.id !== editingTask?.id) ??
+        null)
+      : null;
+
+  const parsedEstimatePreview = parseEstimatedHoursInput(estimatedHoursInput);
+  const previewWorkedSeconds = editingTask
+    ? getTaskWorkedSeconds(editingTask, nowMs)
+    : 0;
+  const isEditingOverdue = editingTask
+    ? isTaskDurationOverdue(
+        {
+          status,
+          estimatedHours: parsedEstimatePreview.valid
+            ? parsedEstimatePreview.value
+            : editingTask.estimatedHours,
+          workedSeconds: editingTask.workedSeconds,
+          workStartedAt: editingTask.workStartedAt,
+        },
+        nowMs,
+      )
+    : false;
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setFormError(null);
@@ -169,6 +217,19 @@ export function TaskModal({
     const trimmedTitle = title.trim();
     if (!trimmedTitle) {
       setFormError("Task name wajib diisi.");
+      return;
+    }
+
+    if (wipConflictTask) {
+      setFormError(buildWipLimitAlert(status, wipConflictTask.title));
+      return;
+    }
+
+    const parsedEstimate = parseEstimatedHoursInput(estimatedHoursInput);
+    if (!parsedEstimate.valid) {
+      setFormError(
+        "Estimasi waktu pengerjaan harus berupa angka lebih dari 0 jam.",
+      );
       return;
     }
 
@@ -192,6 +253,7 @@ export function TaskModal({
               status,
               priority,
               assigneeId: assigneeId || null,
+              estimatedHours: parsedEstimate.value,
               startDate: startDate || null,
               dueDate: dueDate || null,
               progress,
@@ -230,6 +292,7 @@ export function TaskModal({
             status,
             priority,
             assigneeId: assigneeId || null,
+            estimatedHours: parsedEstimate.value,
             startDate: startDate || null,
             dueDate: dueDate || null,
             progress,
@@ -465,27 +528,100 @@ export function TaskModal({
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <label
-                htmlFor="task-pic"
-                className="block text-[14px] font-bold text-[var(--tb-ink)]"
+            {wipConflictTask ? (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-[3px] border-2 border-[var(--tb-overdue-border)] bg-[var(--tb-overdue-bg)] px-3.5 py-2.5 text-[13px] font-bold text-[var(--tb-ink)] shadow-[var(--tb-shadow-xs)]"
               >
-                PIC (Person In Charge)
-              </label>
-              <select
-                id="task-pic"
-                value={assigneeId}
-                onChange={(e) => setAssigneeId(e.target.value)}
-                className={selectClass}
-              >
-                <option value="">— Belum ditentukan —</option>
-                {members.map((member) => (
-                  <option key={member.id} value={member.id}>
-                    {member.name} ({member.email})
-                  </option>
-                ))}
-              </select>
+                <AlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--tb-error)]" />
+                <span>{buildWipLimitAlert(status, wipConflictTask.title)}</span>
+              </div>
+            ) : null}
+
+            <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="task-pic"
+                  className="block text-[14px] font-bold text-[var(--tb-ink)]"
+                >
+                  PIC (Person In Charge)
+                </label>
+                <select
+                  id="task-pic"
+                  value={assigneeId}
+                  onChange={(e) => setAssigneeId(e.target.value)}
+                  className={selectClass}
+                >
+                  <option value="">— Belum ditentukan —</option>
+                  {members.map((member) => (
+                    <option key={member.id} value={member.id}>
+                      {member.name} ({member.email})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="task-estimated-hours"
+                  className="block text-[14px] font-bold text-[var(--tb-ink)]"
+                >
+                  Estimasi Waktu Pengerjaan (Jam)
+                </label>
+                <input
+                  id="task-estimated-hours"
+                  type="number"
+                  min="0.25"
+                  step="any"
+                  placeholder="Misal: 2 (untuk 2 jam)"
+                  value={estimatedHoursInput}
+                  onChange={(e) => setEstimatedHoursInput(e.target.value)}
+                  className={selectClass}
+                />
+                <p className="text-[11px] font-medium text-[var(--tb-ink-muted)]">
+                  Isi angka jam (misal 2 = 2 jam). Timer berjalan saat In Progress.
+                </p>
+              </div>
             </div>
+
+            {isEditMode &&
+            editingTask &&
+            (editingTask.estimatedHours !== null ||
+              previewWorkedSeconds > 0 ||
+              Boolean(editingTask.workStartedAt)) ? (
+              <div
+                className={[
+                  "flex flex-wrap items-center justify-between gap-2 rounded-[3px] border-2 px-3.5 py-2.5 text-[12px] font-bold shadow-[var(--tb-shadow-xs)]",
+                  isEditingOverdue
+                    ? "border-[var(--tb-overdue-border)] bg-[var(--tb-overdue-bg)] text-[var(--tb-ink)]"
+                    : "border-[var(--tb-ink)] bg-[var(--tb-bg)] text-[var(--tb-ink)]",
+                ].join(" ")}
+              >
+                <span>
+                  Waktu Pengerjaan:{" "}
+                  <span className="tabular-nums">
+                    {formatWorkedDuration(
+                      previewWorkedSeconds,
+                      Boolean(editingTask.workStartedAt),
+                    )}
+                  </span>
+                  {parsedEstimatePreview.valid &&
+                  parsedEstimatePreview.value !== null
+                    ? ` / ${formatEstimatedHours(parsedEstimatePreview.value)}`
+                    : ""}
+                </span>
+
+                {isEditingOverdue ? (
+                  <span className="rounded-[2px] border border-[var(--tb-ink)] bg-[var(--tb-urgent-bg)] px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.05em] text-[var(--tb-urgent-ink)]">
+                    OVERDUE
+                  </span>
+                ) : editingTask.workStartedAt ? (
+                  <span className="rounded-[2px] border border-[var(--tb-ink)] bg-[var(--tb-primary)] px-2 py-0.5 text-[10px] font-bold uppercase tracking-[0.05em] text-[var(--tb-on-accent)]">
+                    TIMER AKTIF
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
 
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               <div className="space-y-1.5">

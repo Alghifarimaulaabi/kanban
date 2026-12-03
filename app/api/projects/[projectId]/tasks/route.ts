@@ -5,9 +5,15 @@ import { revalidateTaskViews } from "@/lib/my-tasks";
 import { prisma } from "@/lib/prisma";
 import {
   canAccessProject,
-  formatDateInput,
   parseOptionalDate,
+  serializeKanbanTask,
 } from "@/lib/project-access";
+import {
+  buildWipLimitAlert,
+  formatEstimatedHours,
+  parseEstimatedHoursInput,
+  WIP_LIMITED_STATUSES,
+} from "@/lib/task-time";
 
 const VALID_STATUSES = new Set<TaskStatus>([
   "BACKLOG",
@@ -62,6 +68,7 @@ export async function POST(
     startDate?: string;
     dueDate?: string;
     progress?: number;
+    estimatedHours?: number | string | null;
     initialNotes?: { content?: string; roleTag?: string }[];
   } | null;
 
@@ -69,6 +76,14 @@ export async function POST(
   if (!title) {
     return NextResponse.json(
       { error: "Task name is required." },
+      { status: 400 },
+    );
+  }
+
+  const parsedEstimate = parseEstimatedHoursInput(body?.estimatedHours);
+  if (!parsedEstimate.valid) {
+    return NextResponse.json(
+      { error: "Estimasi waktu pengerjaan harus berupa angka lebih dari 0 jam." },
       { status: 400 },
     );
   }
@@ -98,10 +113,15 @@ export async function POST(
         .filter((n) => n.content.length > 0)
     : [];
 
+  const estimateSuffix =
+    parsedEstimate.value !== null
+      ? ` (Estimasi: ${formatEstimatedHours(parsedEstimate.value)})`
+      : "";
+
   const initialActivities = [
     {
       action: "TASK_CREATED",
-      summary: `Membuat task di kolom ${STATUS_LABELS[status]}`,
+      summary: `Membuat task di kolom ${STATUS_LABELS[status]}${estimateSuffix}`,
       actorId: session.user.id,
     },
     ...initialNotes.map((note) => ({
@@ -111,80 +131,77 @@ export async function POST(
     })),
   ];
 
-  const task = await prisma.task.create({
-    data: {
-      projectId,
-      createdById: session.user.id,
-      title,
-      description: body?.description?.trim() || null,
-      status,
-      priority,
-      progress,
-      startDate: parseOptionalDate(body?.startDate),
-      dueDate: parseOptionalDate(body?.dueDate),
-      assigneeId,
-      comments:
-        initialNotes.length > 0
-          ? {
-              create: initialNotes.map((note) => ({
-                content: note.content,
-                roleTag: note.roleTag,
-                authorId: session.user.id,
-              })),
-            }
-          : undefined,
-      activities: {
-        create: initialActivities,
-      },
-    },
-    include: {
-      assignee: { select: { id: true, name: true, email: true } },
-      comments: {
-        orderBy: { createdAt: "asc" },
-        include: {
-          author: { select: { id: true, name: true, email: true } },
+  const result = await prisma.$transaction(async (tx) => {
+    if (WIP_LIMITED_STATUSES.has(status)) {
+      const existingWip = await tx.task.findFirst({
+        where: { projectId, status },
+        select: { id: true, title: true },
+      });
+      if (existingWip) {
+        return { kind: "conflict" as const, conflict: existingWip };
+      }
+    }
+
+    const task = await tx.task.create({
+      data: {
+        projectId,
+        createdById: session.user.id,
+        title,
+        description: body?.description?.trim() || null,
+        status,
+        priority,
+        progress,
+        estimatedHours: parsedEstimate.value,
+        workStartedAt: status === "IN_PROGRESS" ? new Date() : null,
+        workedSeconds: 0,
+        startDate: parseOptionalDate(body?.startDate),
+        dueDate: parseOptionalDate(body?.dueDate),
+        assigneeId,
+        comments:
+          initialNotes.length > 0
+            ? {
+                create: initialNotes.map((note) => ({
+                  content: note.content,
+                  roleTag: note.roleTag,
+                  authorId: session.user.id,
+                })),
+              }
+            : undefined,
+        activities: {
+          create: initialActivities,
         },
       },
-      activities: {
-        orderBy: { createdAt: "desc" },
-        include: {
-          actor: { select: { id: true, name: true, email: true } },
+      include: {
+        assignee: { select: { id: true, name: true, email: true } },
+        comments: {
+          orderBy: { createdAt: "asc" },
+          include: {
+            author: { select: { id: true, name: true, email: true } },
+          },
+        },
+        activities: {
+          orderBy: { createdAt: "desc" },
+          include: {
+            actor: { select: { id: true, name: true, email: true } },
+          },
         },
       },
-    },
+    });
+
+    return { kind: "ok" as const, task };
   });
+
+  if (result.kind === "conflict") {
+    return NextResponse.json(
+      { error: buildWipLimitAlert(status, result.conflict.title) },
+      { status: 409 },
+    );
+  }
 
   revalidateTaskViews(projectId);
 
   return NextResponse.json(
-    {
-      task: {
-        id: task.id,
-        title: task.title,
-        description: task.description ?? "",
-        status: task.status,
-        priority: task.priority,
-        progress: task.progress,
-        startDate: formatDateInput(task.startDate),
-        dueDate: formatDateInput(task.dueDate),
-        assigneeId: task.assigneeId,
-        assignee: task.assignee,
-        comments: task.comments.map((c) => ({
-          id: c.id,
-          content: c.content,
-          roleTag: c.roleTag === "PIC" ? "PIC" : "QC",
-          createdAt: c.createdAt.toISOString(),
-          author: c.author,
-        })),
-        activities: task.activities.map((a) => ({
-          id: a.id,
-          action: a.action,
-          summary: a.summary,
-          createdAt: a.createdAt.toISOString(),
-          actor: a.actor,
-        })),
-      },
-    },
+    { task: serializeKanbanTask(result.task) },
     { status: 201 },
   );
 }

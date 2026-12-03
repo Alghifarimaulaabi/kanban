@@ -125,20 +125,23 @@ model ProjectMember {
 }
 
 model Task {
-  id          String       @id @default(cuid())
-  title       String
-  description String?
-  status      TaskStatus   @default(BACKLOG)
-  priority    TaskPriority @default(MEDIUM)
-  position    Int          @default(0)
-  progress    Int          @default(0)
-  startDate   DateTime?
-  dueDate     DateTime?
-  projectId   String
-  createdById String?
-  assigneeId  String?
-  createdAt   DateTime     @default(now())
-  updatedAt   DateTime     @updatedAt
+  id             String       @id @default(cuid())
+  title          String
+  description    String?
+  status         TaskStatus   @default(BACKLOG)
+  priority       TaskPriority @default(MEDIUM)
+  position       Int          @default(0)
+  progress       Int          @default(0)
+  estimatedHours Float?
+  workStartedAt  DateTime?
+  workedSeconds  Int          @default(0)
+  startDate      DateTime?
+  dueDate        DateTime?
+  projectId      String
+  createdById    String?
+  assigneeId     String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
 
   project    Project        @relation(fields: [projectId], references: [id], onDelete: Cascade)
   createdBy  User?          @relation("TaskCreator", fields: [createdById], references: [id], onDelete: SetNull)

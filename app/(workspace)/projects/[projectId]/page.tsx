@@ -9,7 +9,7 @@ import {
 import type { MemberFilterValue } from "@/components/kanban/member-filter-dropdown";
 import type { KanbanMember, KanbanTask } from "@/components/kanban/types";
 import { prisma } from "@/lib/prisma";
-import { canAccessProject, formatDateInput } from "@/lib/project-access";
+import { canAccessProject, serializeKanbanTask } from "@/lib/project-access";
 import { requireUserSession } from "@/lib/session";
 
 export const metadata: Metadata = {
@@ -92,32 +92,7 @@ async function ProjectBoardContent({
     role: m.user.role === "admin" ? "admin" : "member",
   }));
 
-  const initialTasks: KanbanTask[] = project.tasks.map((task) => ({
-    id: task.id,
-    title: task.title,
-    description: task.description ?? "",
-    status: task.status,
-    priority: task.priority,
-    progress: task.progress,
-    startDate: formatDateInput(task.startDate),
-    dueDate: formatDateInput(task.dueDate),
-    assigneeId: task.assigneeId,
-    assignee: task.assignee,
-    comments: task.comments.map((comment) => ({
-      id: comment.id,
-      content: comment.content,
-      roleTag: comment.roleTag === "PIC" ? "PIC" : "QC",
-      createdAt: comment.createdAt.toISOString(),
-      author: comment.author,
-    })),
-    activities: task.activities.map((activity) => ({
-      id: activity.id,
-      action: activity.action,
-      summary: activity.summary,
-      createdAt: activity.createdAt.toISOString(),
-      actor: activity.actor,
-    })),
-  }));
+  const initialTasks: KanbanTask[] = project.tasks.map(serializeKanbanTask);
 
   const initialView: ProjectViewTab =
     resolvedSearchParams.view === "calendar" ? "calendar" : "kanban";

@@ -21,6 +21,8 @@
   --tb-amber: #fde68a;
   --tb-error: #b91c1c;
   --tb-error-bg: #fef2f2;
+  --tb-overdue-bg: #fecaca;
+  --tb-overdue-border: #b91c1c;
   --tb-urgent-bg: #b91c1c;
   --tb-urgent-ink: #ffffff;
   --tb-overlay: rgba(23, 23, 23, 0.58);
@@ -55,6 +57,8 @@ html.dark {
   --tb-amber: #f7d768;
   --tb-error: #fca5a5;
   --tb-error-bg: #2c1515;
+  --tb-overdue-bg: #451414;
+  --tb-overdue-border: #ef4444;
   --tb-urgent-bg: #dc2626;
   --tb-urgent-ink: #ffffff;
   --tb-overlay: rgba(8, 8, 7, 0.74);

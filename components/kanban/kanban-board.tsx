@@ -2,10 +2,20 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useMemo, useState, type DragEvent } from "react";
-import { PlusIcon } from "@/components/admin/admin-icons";
+import { useEffect, useMemo, useState, type DragEvent } from "react";
+import { CloseIcon, PlusIcon } from "@/components/admin/admin-icons";
 import { getInitials, type ProjectAccent } from "@/components/admin/types";
 import { BrutalButton } from "@/components/login/brutal-button";
+import { AlertIcon } from "@/components/login/icons";
+import {
+  buildWipLimitAlert,
+  formatEstimatedHours,
+  formatWorkedDuration,
+  getTaskWorkedSeconds,
+  isTaskDueDateOverdue,
+  isTaskDurationOverdue,
+  WIP_LIMITED_STATUSES,
+} from "@/lib/task-time";
 import {
   MemberFilterDropdown,
   type MemberFilterValue,
@@ -93,6 +103,32 @@ function CalendarTabIcon({ className }: { className?: string }) {
   );
 }
 
+function ClockIcon({ className }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2.2"
+      strokeLinecap="square"
+      strokeLinejoin="miter"
+      aria-hidden="true"
+      className={className}
+    >
+      <circle cx="10" cy="10" r="7.5" />
+      <path d="M10 5.5V10L13 12" />
+    </svg>
+  );
+}
+
+function toLocalDateIso(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
 export function KanbanBoard({
   project,
   members,
@@ -166,6 +202,41 @@ export function KanbanBoard({
 
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
   const [dragOverColumn, setDragOverColumn] = useState<TaskStatus | null>(null);
+  const [boardAlert, setBoardAlert] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  const hasActiveTimer = useMemo(
+    () => tasks.some((task) => Boolean(task.workStartedAt)),
+    [tasks],
+  );
+
+  useEffect(() => {
+    if (!hasActiveTimer) return;
+    const immediate = window.setTimeout(() => {
+      setNowMs(Date.now());
+    }, 0);
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => {
+      window.clearTimeout(immediate);
+      window.clearInterval(timer);
+    };
+  }, [hasActiveTimer]);
+
+  const todayIso = toLocalDateIso(nowMs);
+
+  function findWipConflict(
+    targetStatus: TaskStatus,
+    excludeTaskId?: string,
+  ): KanbanTask | null {
+    if (!WIP_LIMITED_STATUSES.has(targetStatus)) return null;
+    return (
+      tasks.find(
+        (task) => task.status === targetStatus && task.id !== excludeTaskId,
+      ) ?? null
+    );
+  }
 
   function switchView(nextView: ProjectViewTab) {
     setActiveView(nextView);
@@ -190,6 +261,13 @@ export function KanbanBoard({
   }
 
   function openCreateModal(status: TaskStatus = "BACKLOG", dueDate = "") {
+    const conflict = findWipConflict(status);
+    if (conflict) {
+      setBoardAlert(buildWipLimitAlert(status, conflict.title));
+      return;
+    }
+
+    setBoardAlert(null);
     setEditingTask(null);
     setDefaultStatus(status);
     setDefaultDueDate(dueDate);
@@ -198,6 +276,7 @@ export function KanbanBoard({
   }
 
   function openEditModal(task: KanbanTask) {
+    setBoardAlert(null);
     setEditingTask(task);
     setDefaultDueDate("");
     setModalVersion((prev) => prev + 1);
@@ -268,11 +347,32 @@ export function KanbanBoard({
     const targetTask = tasks.find((t) => t.id === taskId);
     if (!targetTask || targetTask.status === nextStatus) return;
 
-    const previousStatus = targetTask.status;
+    const conflict = findWipConflict(nextStatus, taskId);
+    if (conflict) {
+      setBoardAlert(buildWipLimitAlert(nextStatus, conflict.title));
+      return;
+    }
+
+    setBoardAlert(null);
+    const previousTask = targetTask;
+
+    const optimisticWorkedSeconds =
+      targetTask.status === "IN_PROGRESS" && nextStatus !== "IN_PROGRESS"
+        ? getTaskWorkedSeconds(targetTask, nowMs)
+        : targetTask.workedSeconds;
+    const optimisticWorkStartedAt =
+      nextStatus === "IN_PROGRESS" ? targetTask.workStartedAt : null;
 
     setTasks((prev) =>
       prev.map((task) =>
-        task.id === taskId ? { ...task, status: nextStatus } : task,
+        task.id === taskId
+          ? {
+              ...task,
+              status: nextStatus,
+              workStartedAt: optimisticWorkStartedAt,
+              workedSeconds: optimisticWorkedSeconds,
+            }
+          : task,
       ),
     );
 
@@ -285,18 +385,19 @@ export function KanbanBoard({
       },
     );
 
+    const data = (await response.json().catch(() => null)) as {
+      task?: KanbanTask;
+      error?: string;
+    } | null;
+
     if (!response.ok) {
       setTasks((prev) =>
-        prev.map((task) =>
-          task.id === taskId ? { ...task, status: previousStatus } : task,
-        ),
+        prev.map((task) => (task.id === taskId ? previousTask : task)),
       );
+      setBoardAlert(data?.error || "Gagal memindahkan task.");
       return;
     }
 
-    const data = (await response.json().catch(() => null)) as {
-      task?: KanbanTask;
-    } | null;
     if (data?.task) {
       setTasks((prev) =>
         prev.map((task) => (task.id === taskId ? data.task! : task)),
@@ -449,6 +550,28 @@ export function KanbanBoard({
         </div>
       </div>
 
+      {/* WIP Limit Alert Banner */}
+      {boardAlert ? (
+        <div
+          role="alert"
+          aria-live="assertive"
+          className="fixed top-20 left-1/2 z-50 flex w-[calc(100%-2rem)] max-w-[640px] -translate-x-1/2 items-start justify-between gap-3 rounded-[4px] border-[3px] border-[var(--tb-overdue-border)] bg-[var(--tb-overdue-bg)] px-4 py-3 text-[13px] font-bold text-[var(--tb-ink)] shadow-[var(--tb-shadow-md)]"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertIcon className="mt-0.5 h-5 w-5 shrink-0 text-[var(--tb-error)]" />
+            <span className="leading-snug">{boardAlert}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBoardAlert(null)}
+            aria-label="Tutup peringatan"
+            className="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[2px] border-2 border-[var(--tb-ink)] bg-[var(--tb-surface)] text-[var(--tb-ink)] hover:bg-[var(--tb-urgent-bg)] hover:text-[var(--tb-urgent-ink)]"
+          >
+            <CloseIcon className="h-4 w-4" />
+          </button>
+        </div>
+      ) : null}
+
       {/* Main Content: Kanban or Calendar */}
       {activeView === "calendar" ? (
         <ProjectCalendar
@@ -463,7 +586,14 @@ export function KanbanBoard({
               const columnTasks = memberFilteredTasks.filter(
                 (t) => t.status === column.id,
               );
+              const totalColumnCount = tasks.filter(
+                (t) => t.status === column.id,
+              ).length;
+              const isWipLimited = WIP_LIMITED_STATUSES.has(column.id);
               const isOver = dragOverColumn === column.id;
+              const dropBlocked =
+                isOver &&
+                Boolean(findWipConflict(column.id, draggingTaskId ?? undefined));
 
               return (
                 <section
@@ -475,7 +605,11 @@ export function KanbanBoard({
                   onDrop={(e) => handleDrop(e, column.id)}
                   className={[
                     "flex min-h-[540px] flex-col rounded-[4px] border-[3px] border-[var(--tb-ink)] bg-[var(--tb-surface)]/95 shadow-[var(--tb-shadow-sm)] transition-colors",
-                    isOver ? "ring-4 ring-[var(--tb-primary)]" : "",
+                    dropBlocked
+                      ? "ring-4 ring-[var(--tb-error)]"
+                      : isOver
+                        ? "ring-4 ring-[var(--tb-primary)]"
+                        : "",
                   ].join(" ")}
                 >
                   {/* Column Header */}
@@ -490,8 +624,17 @@ export function KanbanBoard({
                       <h2 className="text-[14px] font-bold uppercase tracking-[0.04em]">
                         {column.label}
                       </h2>
-                      <span className="rounded-[2px] border-2 border-[var(--tb-ink)] bg-[var(--tb-surface)] px-1.5 py-0.5 text-[11px] font-bold tabular-nums text-[var(--tb-ink)]">
-                        {columnTasks.length}
+                      <span
+                        title={
+                          isWipLimited
+                            ? `Maksimal 1 task di ${column.label}`
+                            : undefined
+                        }
+                        className="rounded-[2px] border-2 border-[var(--tb-ink)] bg-[var(--tb-surface)] px-1.5 py-0.5 text-[11px] font-bold tabular-nums text-[var(--tb-ink)]"
+                      >
+                        {isWipLimited
+                          ? `${totalColumnCount}/1`
+                          : columnTasks.length}
                       </span>
                     </div>
 
@@ -512,91 +655,190 @@ export function KanbanBoard({
                         Drop task di sini
                       </div>
                     ) : (
-                      columnTasks.map((task) => (
-                        <div
-                          key={task.id}
-                          draggable
-                          onDragStart={(e) => handleDragStart(e, task.id)}
-                          onDragEnd={() => {
-                            setDraggingTaskId(null);
-                            setDragOverColumn(null);
-                          }}
-                          onClick={() => openEditModal(task)}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              openEditModal(task);
-                            }
-                          }}
-                          className={[
-                            "tb-tactile-motion cursor-pointer rounded-[3px] border-2 border-[var(--tb-ink)] bg-[var(--tb-surface)] p-3 shadow-[var(--tb-shadow-xs)] hover:-translate-x-0.5 hover:-translate-y-0.5 hover:shadow-[var(--tb-shadow-sm)] focus-visible:outline-solid focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[var(--tb-ink)]",
-                            draggingTaskId === task.id ? "opacity-50" : "",
-                          ].join(" ")}
-                        >
-                          {/* Top row: Priority & QC notes badge */}
-                          <div className="flex items-center justify-between gap-1.5">
-                            <span
-                              className={[
-                                "rounded-[2px] border border-[var(--tb-ink)] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.05em]",
-                                PRIORITY_STYLE[task.priority],
-                              ].join(" ")}
-                            >
-                              {TASK_PRIORITY_LABELS[task.priority]}
-                            </span>
+                      columnTasks.map((task) => {
+                        const totalWorkedSeconds = getTaskWorkedSeconds(
+                          task,
+                          nowMs,
+                        );
+                        const durationOverdue = isTaskDurationOverdue(
+                          task,
+                          nowMs,
+                        );
+                        const dueDateOverdue = isTaskDueDateOverdue(
+                          task,
+                          todayIso,
+                        );
+                        const isOverdue = durationOverdue || dueDateOverdue;
+                        const isRunning =
+                          task.status === "IN_PROGRESS" &&
+                          Boolean(task.workStartedAt);
 
-                            {task.comments.length > 0 ? (
-                              <span className="rounded-[2px] border border-[var(--tb-ink)] bg-[var(--tb-secondary)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--tb-on-accent)]">
-                                QC: {task.comments.length}
-                              </span>
-                            ) : null}
-                          </div>
+                        return (
+                          <div
+                            key={task.id}
+                            draggable
+                            onDragStart={(e) => handleDragStart(e, task.id)}
+                            onDragEnd={() => {
+                              setDraggingTaskId(null);
+                              setDragOverColumn(null);
+                            }}
+                            onClick={() => openEditModal(task)}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                openEditModal(task);
+                              }
+                            }}
+                            className={[
+                              "tb-tactile-motion cursor-pointer rounded-[3px] p-3 transition-colors hover:-translate-x-0.5 hover:-translate-y-0.5 focus-visible:outline-solid focus-visible:outline-[3px] focus-visible:outline-offset-2 focus-visible:outline-[var(--tb-ink)]",
+                              isOverdue
+                                ? "border-[3px] border-[var(--tb-overdue-border)] bg-[var(--tb-overdue-bg)] shadow-[3px_3px_0px_var(--tb-overdue-border)] hover:shadow-[5px_5px_0px_var(--tb-overdue-border)]"
+                                : "border-2 border-[var(--tb-ink)] bg-[var(--tb-surface)] shadow-[var(--tb-shadow-xs)] hover:shadow-[var(--tb-shadow-sm)]",
+                              draggingTaskId === task.id ? "opacity-50" : "",
+                            ].join(" ")}
+                          >
+                            {/* Top row: Priority, Overdue & QC notes badge */}
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <div className="flex items-center gap-1">
+                                <span
+                                  className={[
+                                    "rounded-[2px] border border-[var(--tb-ink)] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.05em]",
+                                    PRIORITY_STYLE[task.priority],
+                                  ].join(" ")}
+                                >
+                                  {TASK_PRIORITY_LABELS[task.priority]}
+                                </span>
+                                {isOverdue ? (
+                                  <span className="rounded-[2px] border border-[var(--tb-ink)] bg-[var(--tb-urgent-bg)] px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.05em] text-[var(--tb-urgent-ink)]">
+                                    OVERDUE
+                                  </span>
+                                ) : null}
+                              </div>
 
-                          {/* Title */}
-                          <h3 className="mt-2 text-[14px] font-bold leading-snug text-[var(--tb-ink)]">
-                            {task.title}
-                          </h3>
-
-                          {/* Progress Bar */}
-                          <div className="mt-2.5">
-                            <div className="mb-1 flex items-center justify-between text-[11px] font-bold tabular-nums text-[var(--tb-ink-muted)]">
-                              <span>Progress</span>
-                              <span>{task.progress}%</span>
+                              {task.comments.length > 0 ? (
+                                <span className="rounded-[2px] border border-[var(--tb-ink)] bg-[var(--tb-secondary)] px-1.5 py-0.5 text-[10px] font-bold text-[var(--tb-on-accent)]">
+                                  QC: {task.comments.length}
+                                </span>
+                              ) : null}
                             </div>
-                            <div className="h-2.5 w-full overflow-hidden rounded-[2px] border border-[var(--tb-ink)] bg-[var(--tb-bg)]">
+
+                            {/* Title */}
+                            <h3 className="mt-2 text-[14px] font-bold leading-snug text-[var(--tb-ink)]">
+                              {task.title}
+                            </h3>
+
+                            {/* Work Time / Estimate Badge on Kanban Card */}
+                            {task.estimatedHours !== null ||
+                            totalWorkedSeconds > 0 ? (
                               <div
-                                className="h-full bg-[var(--tb-primary)]"
-                                style={{ width: `${task.progress}%` }}
-                              />
+                                className={[
+                                  "mt-2 flex items-center justify-between gap-1.5 rounded-[2px] border px-2 py-1 text-[11px] font-bold tabular-nums",
+                                  durationOverdue
+                                    ? "border-[var(--tb-ink)] bg-[var(--tb-urgent-bg)] text-[var(--tb-urgent-ink)]"
+                                    : isRunning
+                                      ? "border-[var(--tb-ink)] bg-[var(--tb-accent)]/30 text-[var(--tb-ink)]"
+                                      : "border-[var(--tb-ink)] bg-[var(--tb-bg)] text-[var(--tb-ink)]",
+                                ].join(" ")}
+                              >
+                                <span className="flex items-center gap-1">
+                                  <ClockIcon className="h-3.5 w-3.5 shrink-0" />
+                                  {task.estimatedHours !== null ? (
+                                    isRunning || totalWorkedSeconds > 0 ? (
+                                      <span>
+                                        {formatWorkedDuration(
+                                          totalWorkedSeconds,
+                                          isRunning,
+                                        )}{" "}
+                                        /{" "}
+                                        {formatEstimatedHours(
+                                          task.estimatedHours,
+                                        )}
+                                      </span>
+                                    ) : (
+                                      <span>
+                                        Est.{" "}
+                                        {formatEstimatedHours(
+                                          task.estimatedHours,
+                                        )}
+                                      </span>
+                                    )
+                                  ) : (
+                                    <span>
+                                      Waktu:{" "}
+                                      {formatWorkedDuration(
+                                        totalWorkedSeconds,
+                                        isRunning,
+                                      )}
+                                    </span>
+                                  )}
+                                </span>
+
+                                {durationOverdue &&
+                                task.estimatedHours !== null ? (
+                                  <span className="text-[10px] uppercase">
+                                    +
+                                    {formatWorkedDuration(
+                                      totalWorkedSeconds -
+                                        Math.round(task.estimatedHours * 3600),
+                                    )}
+                                  </span>
+                                ) : isRunning ? (
+                                  <span className="text-[9px] uppercase tracking-[0.06em]">
+                                    LIVE
+                                  </span>
+                                ) : null}
+                              </div>
+                            ) : null}
+
+                            {/* Progress Bar */}
+                            <div className="mt-2.5">
+                              <div className="mb-1 flex items-center justify-between text-[11px] font-bold tabular-nums text-[var(--tb-ink-muted)]">
+                                <span>Progress</span>
+                                <span>{task.progress}%</span>
+                              </div>
+                              <div className="h-2.5 w-full overflow-hidden rounded-[2px] border border-[var(--tb-ink)] bg-[var(--tb-bg)]">
+                                <div
+                                  className="h-full bg-[var(--tb-primary)]"
+                                  style={{ width: `${task.progress}%` }}
+                                />
+                              </div>
+                            </div>
+
+                            {/* Footer: PIC + Due Date */}
+                            <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--tb-ink)]/25 pt-2 text-[11px]">
+                              {task.assignee ? (
+                                <span className="flex min-w-0 items-center gap-1.5 font-bold text-[var(--tb-ink)]">
+                                  <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[2px] border border-[var(--tb-ink)] bg-[var(--tb-accent)] text-[9px] font-bold text-[var(--tb-on-accent)]">
+                                    {getInitials(task.assignee.name)}
+                                  </span>
+                                  <span className="truncate">
+                                    {task.assignee.name}
+                                  </span>
+                                </span>
+                              ) : (
+                                <span className="font-medium text-[var(--tb-ink-muted)]">
+                                  Unassigned
+                                </span>
+                              )}
+
+                              {task.dueDate ? (
+                                <span
+                                  className={[
+                                    "shrink-0 tabular-nums",
+                                    dueDateOverdue
+                                      ? "font-bold text-[var(--tb-error)]"
+                                      : "font-semibold text-[var(--tb-ink-muted)]",
+                                  ].join(" ")}
+                                >
+                                  Due {task.dueDate}
+                                </span>
+                              ) : null}
                             </div>
                           </div>
-
-                          {/* Footer: PIC + Due Date */}
-                          <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--tb-ink)]/25 pt-2 text-[11px]">
-                            {task.assignee ? (
-                              <span className="flex min-w-0 items-center gap-1.5 font-bold text-[var(--tb-ink)]">
-                                <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[2px] border border-[var(--tb-ink)] bg-[var(--tb-accent)] text-[9px] font-bold text-[var(--tb-on-accent)]">
-                                  {getInitials(task.assignee.name)}
-                                </span>
-                                <span className="truncate">
-                                  {task.assignee.name}
-                                </span>
-                              </span>
-                            ) : (
-                              <span className="font-medium text-[var(--tb-ink-muted)]">
-                                Unassigned
-                              </span>
-                            )}
-
-                            {task.dueDate ? (
-                              <span className="shrink-0 font-semibold tabular-nums text-[var(--tb-ink-muted)]">
-                                Due {task.dueDate}
-                              </span>
-                            ) : null}
-                          </div>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 </section>
@@ -618,6 +860,7 @@ export function KanbanBoard({
           }}
           projectId={project.id}
           members={members}
+          tasks={tasks}
           currentUserName={currentUser.name}
           defaultStatus={defaultStatus}
           defaultDueDate={defaultDueDate}
